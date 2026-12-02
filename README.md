@@ -1,2 +1,2 @@
-# DNS-Filter
-Simple python script which acts like a pi-hole.
+# DNS-Filter (Pyhole)
+Vibe coded application written in Python which acts like a pi-hole.
