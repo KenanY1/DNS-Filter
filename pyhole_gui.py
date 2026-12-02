@@ -178,6 +178,17 @@ def run_admin(args: list[str], prompt: str) -> tuple[bool, str]:
 
     pyhole.py wird vorher nach /tmp kopiert: macOS verbietet Admin-Befehlen sonst
     womöglich den Zugriff auf Downloads, Schreibtisch und Dokumente."""
+    if pyhole.FROZEN:
+        # Gebaute App: das App-Programm selbst startet die Engine (--engine)
+        root = pyhole.app_root()
+        home = Path.home()
+        if MAC and any(root.resolve().is_relative_to(home / d)
+                       for d in ("Downloads", "Desktop", "Documents")):
+            return False, ("Bitte verschiebe pyhole.app zuerst in den Programme-Ordner. "
+                           "Aus Downloads, Schreibtisch oder Dokumente darf macOS die App "
+                           "nicht mit Admin-Rechten starten.")
+        return _run_privileged([*pyhole.engine_cmd(), *args, "--owner", getpass.getuser()],
+                               prompt)
     stage = Path(tempfile.mkdtemp(prefix="pyhole-"))
     try:
         shutil.copy2(HERE / "pyhole.py", stage / "pyhole.py")
@@ -191,26 +202,31 @@ def run_admin(args: list[str], prompt: str) -> tuple[bool, str]:
                 "dns_backup.json", "*.log", "*.tmp"))
         os.chmod(stage, 0o755)
         cmd = [sys.executable, str(stage / "pyhole.py"), *args, "--owner", getpass.getuser()]
-        if MAC:
-            sh = " ".join(shlex.quote(c) for c in cmd) + " 2>&1"
-            esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')
-            script = (f'do shell script "{esc(sh)}" with prompt "{esc(prompt)}" '
-                      f'with administrator privileges')
-            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
-            if r.returncode != 0:
-                if "-128" in r.stderr:
-                    return False, ""
-                return False, r.stderr.replace("execution error:", "").strip()
-            return True, r.stdout
-        if shutil.which("pkexec"):
-            r = subprocess.run(["pkexec", *cmd], capture_output=True, text=True)
-            if r.returncode in (126, 127) and "Error" not in (r.stderr or ""):
-                return False, ""
-            return r.returncode == 0, (r.stdout + r.stderr)
-        return False, ("pkexec fehlt. Bitte im Terminal ausführen:\nsudo "
-                       + " ".join(shlex.quote(c) for c in cmd))
+        return _run_privileged(cmd, prompt)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
+
+
+def _run_privileged(cmd: list[str], prompt: str) -> tuple[bool, str]:
+    """cmd mit Admin-Rechten ausführen: macOS-Passwortdialog bzw. pkexec unter Linux."""
+    if MAC:
+        sh = " ".join(shlex.quote(c) for c in cmd) + " 2>&1"
+        esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')
+        script = (f'do shell script "{esc(sh)}" with prompt "{esc(prompt)}" '
+                  f'with administrator privileges')
+        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        if r.returncode != 0:
+            if "-128" in r.stderr:
+                return False, ""
+            return False, r.stderr.replace("execution error:", "").strip()
+        return True, r.stdout
+    if shutil.which("pkexec"):
+        r = subprocess.run(["pkexec", *cmd], capture_output=True, text=True)
+        if r.returncode in (126, 127) and "Error" not in (r.stderr or ""):
+            return False, ""
+        return r.returncode == 0, (r.stdout + r.stderr)
+    return False, ("pkexec fehlt. Bitte im Terminal ausführen:\nsudo "
+                   + " ".join(shlex.quote(c) for c in cmd))
 
 
 def last_error(text: str) -> str:

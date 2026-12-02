@@ -1,0 +1,19 @@
+# Laufzeitdaten – enthalten den Zugangsschlüssel (api_token) und dein Query-Log
+pyhole_data/
+*.log
+
+# Build
+.build-venv/
+build/
+dist/
+*.spec
+pyhole.png
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# macOS
+.DS_Store

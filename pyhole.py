@@ -404,7 +404,9 @@ class FilterState:
 class Filter:
     FILES = {
         "adlists.txt": "# Blocklisten: eine URL oder ein lokaler Dateipfad pro Zeile\n"
-                       f"{DEFAULT_ADLIST}\n",
+                       f"{DEFAULT_ADLIST}\n"
+                       "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/"
+                       "wildcard/pro-onlydomains.txt\n",
         "blacklist.txt": "# Eigene Sperren: eine Domain pro Zeile (Subdomains werden mitgesperrt)\n",
         "whitelist.txt": "# Ausnahmen: 'example.com' = genau diese Domain,\n"
                          "# '*.example.com' = Domain und alle Subdomains\n",
@@ -1597,6 +1599,34 @@ SYSTEMD_UNIT = Path("/etc/systemd/system/pyhole.service")
 SERVICE_ACTIONS = ("start", "stop", "autostart-on", "autostart-off", "grant", "uninstall")
 
 
+FROZEN = bool(getattr(sys, "frozen", False))      # als App gebaut (PyInstaller)?
+
+
+def app_root() -> Path | None:
+    """Bei der gebauten App: der Ordner, der als Ganzes kopiert wird
+    (macOS: pyhole.app, Linux: der dist-Ordner). Sonst None."""
+    if not FROZEN:
+        return None
+    exe = Path(sys.executable).resolve()
+    for p in exe.parents:
+        if p.suffix == ".app":
+            return p
+    return exe.parent
+
+
+def engine_cmd(base: Path | None = None) -> list[str]:
+    """Befehl, der die pyhole-Engine startet – aus dem Dienstordner (base) oder von hier.
+    Skript:  python3 …/pyhole.py      Gebaute App:  …/pyhole.app/Contents/MacOS/pyhole --engine"""
+    if not FROZEN:
+        script = base / "pyhole.py" if base else Path(__file__).resolve()
+        return [sys.executable, str(script)]
+    root = app_root()
+    exe = Path(sys.executable).resolve()
+    if base:
+        exe = base / root.name / exe.relative_to(root)
+    return [str(exe), "--engine"]
+
+
 def service_base() -> Path:
     # Nicht in ~/Downloads o.ä. lassen: macOS verbietet Hintergrunddiensten den
     # Zugriff auf Schreibtisch, Dokumente und Downloads.
@@ -1680,11 +1710,15 @@ def _prepare_files(owner: str | None) -> None:
     """pyhole.py ins Dienstverzeichnis kopieren, Daten übernehmen, Schlüssel freigeben."""
     base, data = service_base(), service_data()
     base.mkdir(parents=True, exist_ok=True)
-    src = Path(__file__).resolve()
-    if src != (base / "pyhole.py").resolve():
-        shutil.copy2(src, base / "pyhole.py")
-    src_data = src.parent / "pyhole_data"
-    if src_data.is_dir() and not data.exists():
+    if FROZEN:
+        _install_app(base)
+        src_data = None
+    else:
+        src = Path(__file__).resolve()
+        if src != (base / "pyhole.py").resolve():
+            shutil.copy2(src, base / "pyhole.py")
+        src_data = src.parent / "pyhole_data"
+    if src_data and src_data.is_dir() and not data.exists():
         # Listen, Blocklisten-Cache und Zugangsschlüssel übernehmen
         shutil.copytree(src_data, data, ignore=shutil.ignore_patterns(
             "dns_backup.json", "*.log", "*.tmp"))
@@ -1693,6 +1727,31 @@ def _prepare_files(owner: str | None) -> None:
     data.chmod(0o755)
     Filter(data, 86400).init_files()
     _grant(owner)
+
+
+def _install_app(base: Path) -> None:
+    """Gebaute App ins Dienstverzeichnis kopieren – nur wenn sie sich geändert hat.
+    So läuft der Dienst weiter, auch wenn pyhole.app verschoben oder gelöscht wird."""
+    root = app_root()
+    dest = base / root.name
+    if root.resolve() == dest.resolve():
+        return
+    rel = Path(sys.executable).resolve().relative_to(root)
+    src_exe, dst_exe = root / rel, dest / rel
+    if dst_exe.exists():
+        a, b = src_exe.stat(), dst_exe.stat()
+        if a.st_size == b.st_size and int(a.st_mtime) == int(b.st_mtime):
+            return                                   # gleiche Version, nichts zu tun
+    tmp = base / (root.name + ".neu")
+    shutil.rmtree(tmp, ignore_errors=True)
+    shutil.copytree(root, tmp, symlinks=True)
+    old = base / (root.name + ".alt")
+    shutil.rmtree(old, ignore_errors=True)
+    if dest.exists():
+        os.rename(dest, old)
+    os.rename(tmp, dest)
+    shutil.rmtree(old, ignore_errors=True)
+    log.info("App installiert nach %s", dest)
 
 
 def _grant(owner: str | None) -> None:
@@ -1712,8 +1771,7 @@ def _write_launchd(autostart: bool, extra: list[str]) -> None:
     logfile = str(data / "pyhole.log")
     job = {
         "Label": SERVICE_LABEL,
-        "ProgramArguments": [sys.executable, str(base / "pyhole.py"), "--data-dir", str(data),
-                             *extra],
+        "ProgramArguments": [*engine_cmd(base), "--data-dir", str(data), *extra],
         "WorkingDirectory": str(base),
         "RunAtLoad": autostart,
         "ExitTimeOut": 30,                    # Zeit zum Zurückstellen des DNS
@@ -1734,8 +1792,8 @@ def _write_launchd(autostart: bool, extra: list[str]) -> None:
         with open(CLEANUP_PLIST, "wb") as f:
             plistlib.dump({
                 "Label": CLEANUP_LABEL,
-                "ProgramArguments": [sys.executable, str(base / "pyhole.py"),
-                                     "--data-dir", str(data), "--restore-dns"],
+                "ProgramArguments": [*engine_cmd(base), "--data-dir", str(data),
+                                     "--restore-dns"],
                 "RunAtLoad": True,
                 "StandardOutPath": logfile,
                 "StandardErrorPath": logfile,
@@ -1745,8 +1803,7 @@ def _write_launchd(autostart: bool, extra: list[str]) -> None:
 
 def _write_systemd(extra: list[str]) -> None:
     base, data = service_base(), service_data()
-    py = shlex.quote(sys.executable)
-    script = shlex.quote(str(base / "pyhole.py"))
+    engine = " ".join(shlex.quote(c) for c in engine_cmd(base))
     datadir = shlex.quote(str(data))
     SYSTEMD_UNIT.write_text(f"""[Unit]
 Description=pyhole DNS-Filter
@@ -1754,9 +1811,9 @@ After=network-online.target NetworkManager.service
 Wants=network-online.target
 
 [Service]
-ExecStart={py} {script} --data-dir {datadir} {" ".join(shlex.quote(a) for a in extra)}
+ExecStart={engine} --data-dir {datadir} {" ".join(shlex.quote(a) for a in extra)}
 # Sicherheitsnetz: DNS auch nach einem Absturz zurückstellen
-ExecStopPost={py} {script} --data-dir {datadir} --restore-dns
+ExecStopPost={engine} --data-dir {datadir} --restore-dns
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=30
